@@ -228,6 +228,9 @@
     const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
     const TOTAL_NUMBERS = 299;
     const STORAGE_KEY = "desafio-economia-1-a-299-v1";
+    function userStorageKey(userId) {
+      return `${STORAGE_KEY}:user:${userId}`;
+    }
     const grid = document.getElementById("numberGrid");
     const totalEl = document.getElementById("total");
     const countEl = document.getElementById("count");
@@ -283,29 +286,45 @@
       document.getElementById("cloudStatus").textContent = message;
     }
     function saveCloudProgress() {
-      if (!currentUser) return Promise.resolve();
+      if (!currentUser) {
+        saveLocalProgress();
+        return Promise.resolve();
+      }
       const userId = currentUser.id;
       const numbers = [...marked].sort((a, b) => a - b);
-      // Keep a local backup immediately, even if the network is temporarily unavailable.
-      saveLocalProgress();
-      setCloudStatus("Salvando suas alterações na nuvem…");
+
+      // Save immediately to a per-account local backup before contacting the network.
+      try {
+        localStorage.setItem(userStorageKey(userId), JSON.stringify(numbers));
+        saveLocalProgress();
+      } catch {}
+      setCloudStatus("Salvando na nuvem…");
 
       saveQueue = saveQueue.catch(() => {}).then(async () => {
         if (!currentUser || currentUser.id !== userId) return;
-        const { error } = await supabaseClient.from("savings_progress").upsert({
-          user_id: userId,
-          marked_numbers: numbers,
-          updated_at: new Date().toISOString()
-        }, { onConflict: "user_id" });
+        try {
+          const { data, error } = await supabaseClient
+            .from("savings_progress")
+            .upsert({
+              user_id: userId,
+              marked_numbers: numbers,
+              updated_at: new Date().toISOString()
+            }, { onConflict: "user_id" })
+            .select("user_id")
+            .single();
 
-        if (!currentUser || currentUser.id !== userId) return;
-        if (error) {
-          setCloudStatus(`Não foi possível salvar na nuvem: ${error.message}. A cópia local foi mantida.`);
-        } else {
-          // Only show "saved" if this snapshot is still the latest one.
+          if (!currentUser || currentUser.id !== userId) return;
+          if (error) {
+            setCloudStatus(`Erro ao salvar na nuvem: ${error.message}. Seus números continuam guardados neste aparelho.`);
+            return;
+          }
           const latest = [...marked].sort((a, b) => a - b);
           if (latest.length === numbers.length && latest.every((n, i) => n === numbers[i])) {
-            setCloudStatus("Tudo salvo na nuvem ✓");
+            setCloudStatus("Salvo na nuvem ✓");
+          }
+        } catch (error) {
+          if (currentUser?.id === userId) {
+            setCloudStatus(`Falha de conexão: ${error.message || "não foi possível sincronizar"}. Cópia local preservada.`);
           }
         }
       });
@@ -333,21 +352,42 @@
       document.getElementById("appContent").hidden = false;
       document.getElementById("accountEmail").textContent = user.email || "Conta conectada";
       setCloudStatus("Carregando seus números salvos…");
+
+      // Read this account's local backup first, so a temporary cloud error never blanks the screen.
+      let localNumbers = [];
+      try {
+        const raw = localStorage.getItem(userStorageKey(user.id));
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            localNumbers = parsed.filter(n => Number.isInteger(n) && n >= 1 && n <= TOTAL_NUMBERS);
+          }
+        }
+      } catch {}
+
       const { data, error } = await supabaseClient.from("savings_progress")
         .select("marked_numbers").eq("user_id", user.id).maybeSingle();
       if (currentUser?.id !== user.id) return;
+
       if (error) {
-        setCloudStatus(`Erro ao carregar dados: ${error.message}. Confira se executou o SQL de configuração.`);
-        marked = new Set();
+        // Preserve local progress and explain the actual database error instead of clearing it.
+        marked = new Set(localNumbers);
+        setCloudStatus(`Não foi possível carregar da nuvem: ${error.message}. Mantive a cópia deste aparelho.`);
       } else if (data) {
         marked = new Set((data.marked_numbers || []).filter(n => Number.isInteger(n) && n >= 1 && n <= TOTAL_NUMBERS));
-        setCloudStatus("Seus números foram carregados da nuvem ✓");
+        try { localStorage.setItem(userStorageKey(user.id), JSON.stringify([...marked])); } catch {}
+        setCloudStatus("Números carregados da nuvem ✓");
       } else {
-        // Uma conta nova começa vazia para nunca misturar dados de outra pessoa
-        // que possa ter usado o mesmo navegador neste aparelho.
-        marked = new Set();
-        await saveCloudProgress();
+        // If this account has no cloud row yet, restore its local backup and upload it.
+        marked = new Set(localNumbers);
+        if (localNumbers.length) {
+          setCloudStatus("Recuperando seus números deste aparelho…");
+          await saveCloudProgress();
+        } else {
+          setCloudStatus("Conta conectada. Marque um número para começar.");
+        }
       }
+
       saveLocalProgress();
       renderNumbers();
     }
@@ -486,6 +526,14 @@
     });
     window.addEventListener("online", () => {
       if (currentUser) saveCloudProgress();
+    });
+    window.addEventListener("pagehide", () => {
+      if (currentUser) {
+        try {
+          localStorage.setItem(userStorageKey(currentUser.id), JSON.stringify([...marked]));
+          saveLocalProgress();
+        } catch {}
+      }
     });
 
     updateSummary();
