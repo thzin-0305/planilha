@@ -217,7 +217,7 @@
       </div>
     </section>
 
-    <p class="note">Seu progresso fica salvo na sua conta Supabase e sincronizado entre aparelhos.</p>
+    <p class="note">Cada alteração é salva automaticamente na sua conta Supabase. Uma cópia local também é mantida neste navegador.</p>
     </div>
   </main>
 
@@ -239,7 +239,8 @@
     let marked = loadProgress();
     let currentUser = null;
     let authMode = "login";
-    let saveTimer = null;
+    // Saves are serialized so rapid taps cannot overwrite a newer snapshot with an older one.
+    let saveQueue = Promise.resolve();
 
     function loadProgress() {
       try {
@@ -281,24 +282,42 @@
     function setCloudStatus(message) {
       document.getElementById("cloudStatus").textContent = message;
     }
-    async function saveCloudProgress() {
-      if (!currentUser) return;
+    function saveCloudProgress() {
+      if (!currentUser) return Promise.resolve();
       const userId = currentUser.id;
-      const numbers = [...marked];
+      const numbers = [...marked].sort((a, b) => a - b);
+      // Keep a local backup immediately, even if the network is temporarily unavailable.
+      saveLocalProgress();
       setCloudStatus("Salvando suas alterações na nuvem…");
-      const { error } = await supabaseClient.from("savings_progress").upsert({
-        user_id: userId,
-        marked_numbers: numbers,
-        updated_at: new Date().toISOString()
-      }, { onConflict: "user_id" });
-      if (currentUser?.id !== userId) return;
-      setCloudStatus(error ? `Não foi possível sincronizar: ${error.message}` : "Tudo salvo na nuvem ✓");
+
+      saveQueue = saveQueue.catch(() => {}).then(async () => {
+        if (!currentUser || currentUser.id !== userId) return;
+        const { error } = await supabaseClient.from("savings_progress").upsert({
+          user_id: userId,
+          marked_numbers: numbers,
+          updated_at: new Date().toISOString()
+        }, { onConflict: "user_id" });
+
+        if (!currentUser || currentUser.id !== userId) return;
+        if (error) {
+          setCloudStatus(`Não foi possível salvar na nuvem: ${error.message}. A cópia local foi mantida.`);
+        } else {
+          // Only show "saved" if this snapshot is still the latest one.
+          const latest = [...marked].sort((a, b) => a - b);
+          if (latest.length === numbers.length && latest.every((n, i) => n === numbers[i])) {
+            setCloudStatus("Tudo salvo na nuvem ✓");
+          }
+        }
+      });
+      return saveQueue;
     }
+
     function scheduleCloudSave() {
-      if (!currentUser) return;
-      clearTimeout(saveTimer);
-      saveTimer = setTimeout(saveCloudProgress, 350);
+      // Save after every action instead of waiting for a debounce timer.
+      // This reduces the chance of losing the last changes when the page is closed.
+      return saveCloudProgress();
     }
+
     function toggleNumber(number, button) {
       if (marked.has(number)) marked.delete(number); else marked.add(number);
       button.classList.toggle("done", marked.has(number));
@@ -334,7 +353,6 @@
     }
     function showSignedOut() {
       currentUser = null;
-      clearTimeout(saveTimer);
       document.getElementById("authSignedOut").hidden = false;
       document.getElementById("authSignedIn").hidden = true;
       document.getElementById("appContent").hidden = true;
@@ -466,6 +484,10 @@
         showSignedOut();
       }
     });
+    window.addEventListener("online", () => {
+      if (currentUser) saveCloudProgress();
+    });
+
     updateSummary();
   </script>
 </body>
